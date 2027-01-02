@@ -51,7 +51,9 @@ const T_CELL_WIDTH: u16 = 0xD635;
 const T_WIDTH_INDENT: u16 = 0xF661;
 
 /// `Fts` units of a preferred width ([MS-DOC] Fts): fiftieths of a percent, and twips. Nil (0)
-/// and automatic (1) state no size.
+/// and automatic (1) state no size: nil is to be ignored, automatic says there is no preferred
+/// width.
+const FTS_AUTO: u8 = 1;
 const FTS_PERCENT: u8 = 2;
 const FTS_DXA: u8 = 3;
 /// A TC80 is 20 bytes: `tcgrf`, `wWidth`, then four Brc80s ([MS-DOC] TC80).
@@ -152,19 +154,49 @@ impl RowInfo {
         }
     }
 
-    /// Give cell `c` the preferred width `w`. A cell has one preferred width, so a width in the
-    /// other unit from an earlier sprm goes: the later sprm wins whole.
-    fn set_width(&mut self, c: u8, w: Preferred) {
+    /// Take the preferred width a `sprmTCellWidth` operand (`TableCellWidthOperand`: cb, itcFirst,
+    /// itcLim, then an `FtsWWidth_TablePart`: ftsWidth, wWidth) gives its cells: twips, fiftieths
+    /// of a percent, or automatic, which is no preferred width, so an earlier one goes. A nil
+    /// width is to be ignored ([MS-DOC] Fts).
+    fn set_cell_widths(&mut self, operand: &[u8]) {
+        let [_, a, b, fts, w0, w1, ..] = operand else { return };
+        let w = match *fts {
+            FTS_DXA => Some(Preferred::Points((i16::from_le_bytes([*w0, *w1]) as f32 / 20.0).clamp(0.0, 1584.0))),
+            FTS_PERCENT => Some(Preferred::Percent((u16::from_le_bytes([*w0, *w1]) as f32 / 50.0).clamp(0.0, 100.0))),
+            FTS_AUTO => None,
+            _ => return,
+        };
+        for c in *a..(*b).min(MAX_COLS as u8) {
+            self.set_width(c, w);
+        }
+    }
+
+    /// Give cell `c` the preferred width `w`, or none for an automatic one. A cell has one
+    /// preferred width, so a width from an earlier sprm goes, whatever its unit: the later sprm
+    /// wins whole.
+    fn set_width(&mut self, c: u8, w: Option<Preferred>) {
         match w {
-            Preferred::Points(w) => {
+            Some(Preferred::Points(w)) => {
                 set(&mut self.widths, c, w);
                 self.width_pcts.retain(|(k, _)| *k != c);
             }
-            Preferred::Percent(pct) => {
+            Some(Preferred::Percent(pct)) => {
                 set(&mut self.width_pcts, c, pct);
                 self.widths.retain(|(k, _)| *k != c);
             }
+            None => {
+                self.widths.retain(|(k, _)| *k != c);
+                self.width_pcts.retain(|(k, _)| *k != c);
+            }
         }
+    }
+
+    /// The preferred width of cells `a..b` merged into one, in points and as a percentage: the
+    /// merged cell is as wide as its parts together, and a part without a width leaves that to
+    /// the grid.
+    fn merged_width(&self, a: u8, b: u8) -> (Option<f32>, Option<f32>) {
+        let of = |slots: &[(u8, f32)]| (a..b).map(|c| slots.iter().rfind(|(k, _)| *k == c).map(|(_, w)| *w)).sum::<Option<f32>>();
+        (of(&self.widths), of(&self.width_pcts))
     }
 }
 
@@ -320,24 +352,7 @@ pub(crate) fn decode_with_revs(papx: &[u8], revs: Option<&Revisions>) -> RowInfo
                     set(&mut r.shading, (first + i) as u8, shd_rgb(b));
                 }
             }
-            T_CELL_WIDTH => {
-                // Operand: cb (1 byte), itcFirst (1 byte), itcLim (1 byte), ftsWidth (1 byte), wWidth (2 bytes).
-                // [MS-DOC] §2.9.290 sprmTCellWidth (0xD635).
-                // ftsWidth: 3 = twips (dxa), 2 = percentage (50ths of a percent).
-                if let [_, a, b, fts, w0, w1, ..] = prl.operand {
-                    if *fts == 3 {
-                        let w = (i16::from_le_bytes([*w0, *w1]) as f32 / 20.0).clamp(0.0, 1584.0);
-                        for c in *a..(*b).min(MAX_COLS as u8) {
-                            r.set_width(c, Preferred::Points(w));
-                        }
-                    } else if *fts == 2 {
-                        let pct = (u16::from_le_bytes([*w0, *w1]) as f32 / 50.0).clamp(0.0, 100.0);
-                        for c in *a..(*b).min(MAX_COLS as u8) {
-                            r.set_width(c, Preferred::Percent(pct));
-                        }
-                    }
-                }
-            }
+            T_CELL_WIDTH => r.set_cell_widths(prl.operand),
             T_VERT_ALIGN => {
                 if let [_, a, b, va, ..] = prl.operand {
                     let v = match va {
@@ -448,18 +463,23 @@ pub(crate) fn assemble(paras: Vec<ParaOut>) -> Blocks {
     }
     fn build_row(mut cells: Vec<Cell>, info: &RowInfo) -> Row {
         // Per-cell overrides first (sprm cell indices count pre-merge cells), then merges.
+        let count = cells.len().min(usize::from(u8::MAX)) as u8;
         for (i, c) in cells.iter_mut().enumerate() {
             let idx = i as u8;
             apply_cell_props(&mut c.props, idx, info);
             if let (Some(rev), Some(old_info)) = (info.fmt_rev, info.old.as_deref()) {
                 let mut old_props = CellProps { span: 1, ..Default::default() };
                 apply_cell_props(&mut old_props, idx, old_info);
+                // A cell that was merged was as wide as its parts together then, as the merged
+                // cell is now (below): the old width is not the first part's alone.
                 if let Some(&(a, b)) = old_info.merges.iter().take(MAX_COLS).find(|&&(a, b)| a == idx && b > a) {
                     old_props.span = (u32::from(b - a)).min(63);
+                    (old_props.width, old_props.width_pct) = old_info.merged_width(a, b.min(count));
                 }
                 let mut new_compare = c.props.clone();
                 if let Some(&(a, b)) = info.merges.iter().take(MAX_COLS).find(|&&(a, b)| a == idx && b > a) {
                     new_compare.span = (u32::from(b - a)).min(63);
+                    (new_compare.width, new_compare.width_pct) = info.merged_width(a, b.min(count));
                 }
                 let old_override = old_props.width.is_some();
                 let new_override = new_compare.width.is_some();
@@ -659,17 +679,20 @@ fn def_table_edges(operand: &[u8]) -> Vec<f32> {
 
 /// The preferred widths the TC80s of a `sprmTDefTable` operand state, by cell index: `wWidth`
 /// in the unit of `tcgrf.ftsWidth` (bits 9-11; [MS-DOC] TC80, TCGRF). The TC80s follow the
-/// `itcMac + 1` edges; cells without one, or with a nil or automatic width, state none (Word 97
-/// leaves the unit bits zero).
-fn def_table_widths(operand: &[u8]) -> Vec<(u8, Preferred)> {
+/// `itcMac + 1` edges. An automatic width is `None`: the cell has no preferred width, whatever
+/// a sprm before said. Cells without a TC80, or with a nil width, are left out: they state
+/// nothing (Word 97 leaves the unit bits zero).
+fn def_table_widths(operand: &[u8]) -> Vec<(u8, Option<Preferred>)> {
     let itc = operand.get(2).copied().unwrap_or(0) as usize;
     let tcs = operand.get(3 + (itc + 1) * 2..).unwrap_or(&[]);
     let mut out = Vec::new();
     for (i, tc) in tcs.as_chunks::<TC80_LEN>().0.iter().take(itc.min(MAX_COLS)).enumerate() {
-        if let [g0, g1, w0, w1, ..] = tc
-            && let Some(w) = preferred((u16::from_le_bytes([*g0, *g1]) >> 9) as u8 & 7, [*w0, *w1], 100.0)
-        {
-            out.push((i as u8, w));
+        let [g0, g1, w0, w1, ..] = tc;
+        let fts = (u16::from_le_bytes([*g0, *g1]) >> 9) as u8 & 7;
+        match preferred(fts, [*w0, *w1], 100.0) {
+            Some(w) => out.push((i as u8, Some(w))),
+            None if fts == FTS_AUTO => out.push((i as u8, None)),
+            None => {}
         }
     }
     out

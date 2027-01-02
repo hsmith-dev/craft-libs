@@ -4,14 +4,19 @@
 
 use craft_wordmodel::table::Table;
 
-use super::{StructSpec, grpprl, read, struct_doc};
+use super::{StructSpec, grpprl, read, sprm_cb, struct_doc, sttbf_bkmk};
 
 const T_DXA_LEFT: u16 = 0x9601;
 const T_DXA_GAP_HALF: u16 = 0x9602;
 const T_TABLE_WIDTH: u16 = 0xF614;
 const T_MERGE: u16 = 0x5624;
 const T_WIDTH_INDENT: u16 = 0xF661;
+const T_VERT_ALIGN: u16 = 0xD62C;
+const T_PROP_RMARK: u16 = 0xD667;
+const T_WALL: u16 = 0x3668;
 /// `Fts` units.
+const NIL: u8 = 0;
+const AUTO: u8 = 1;
 const PERCENT: u8 = 2;
 const DXA: u8 = 3;
 
@@ -65,7 +70,8 @@ fn table_of(cells: usize, rows: &[Vec<u8>]) -> Table {
         plf_lfo: Vec::new(),
         note_stories: vec![],
         endnote_stories: vec![],
-        extra_pairs: Vec::new(),
+        // The author a row's property revision mark names.
+        extra_pairs: vec![(51, sttbf_bkmk(&["Ada"]))],
         data_stream: Vec::new(),
     };
     let doc = read(&struct_doc(&spec)).expect("opens");
@@ -183,4 +189,48 @@ fn merged_cells_are_as_wide_as_their_parts_together() {
     let t = table_of(3, &[[edges, grpprl(&[(T_MERGE, &[0, 2])])].concat()]);
     assert_eq!(t.rows[0].cells.iter().map(|c| c.span()).collect::<Vec<_>>(), [2, 1]);
     assert_eq!(widths(&t, 0), [Some(150.0), Some(50.0)]);
+}
+
+#[test]
+fn an_automatic_cell_width_takes_the_earlier_width_away() {
+    // [MS-DOC] Fts: automatic says "no preferred width is specified", so the cell has none
+    // whatever a sprm before it said; nil is a size that "MUST be ignored", so it says nothing.
+    let cell_width = |unit: u8, w: u16| [&0xD635u16.to_le_bytes()[..], &[5, 1, 2, unit], &w.to_le_bytes()].concat();
+    let twips = def_table(&[0, 1000, 3000], &[(DXA, 1000), (DXA, 2000)]);
+    let stated = preferred(&table_of(2, std::slice::from_ref(&twips)));
+    let t = table_of(2, &[[twips.clone(), cell_width(AUTO, 0)].concat()]);
+    assert_eq!(preferred(&t), [stated[0], (None, None)], "over twips, for the cell the sprm names only");
+    let t = table_of(2, &[[def_table(&[0, 1000, 3000], &[(PERCENT, 1250), (PERCENT, 3750)]), cell_width(AUTO, 0)].concat()]);
+    assert_eq!(preferred(&t)[1], (None, None), "over a percentage");
+    let t = table_of(2, &[[twips.clone(), cell_width(NIL, 3000)].concat()]);
+    assert_eq!(preferred(&t), stated, "a nil width is ignored");
+    // The same for the TC80s of a sprmTDefTable that comes last.
+    let t = table_of(2, &[[cell_width(DXA, 3000), def_table(&[0, 1000, 3000], &[(AUTO, 0), (AUTO, 0)])].concat()]);
+    assert_eq!(preferred(&t), [(None, None), (None, None)]);
+    let kept = preferred(&table_of(2, &[[cell_width(DXA, 3000), def_table(&[0, 1000, 3000], &[(NIL, 0), (NIL, 0)])].concat()]));
+    assert!(kept[1].0.is_some(), "a nil TC80 is ignored: {kept:?}");
+}
+
+#[test]
+fn the_old_width_of_a_merged_cell_is_its_parts_together_too() {
+    // Two cells merged before the sprmTWall and after it; the tracked change is to the vertical
+    // alignment only, so the width before is the merged cell's width now, not its first part's.
+    let mark = sprm_cb(T_PROP_RMARK, &[1, 0, 0, 0x21, 0x2B, 0xC3, 0x07]);
+    let row = |unit: u8, sizes: [u16; 3], change: &[u8]| {
+        let cells = sizes.map(|w| (unit, w));
+        [def_table(&[0, 1000, 3000, 4000], &cells), grpprl(&[(T_MERGE, &[0, 2]), (T_WALL, &[1])]), change.to_vec(), mark.clone()].concat()
+    };
+    let centred = sprm_cb(T_VERT_ALIGN, &[0, 1, 1]);
+    for (unit, sizes) in [(DXA, [1000, 2000, 1000]), (PERCENT, [1250, 2500, 1250])] {
+        let t = table_of(3, &[row(unit, sizes, &centred)]);
+        let merged = &t.rows[0].cells[0].props;
+        let first_part = preferred(&table_of(3, &[def_table(&[0, 1000, 3000, 4000], &sizes.map(|w| (unit, w)))]))[0];
+        let old = &merged.fmt_change.as_deref().expect("the alignment change is tracked").old;
+        assert_eq!(old.span, 2);
+        assert_eq!((old.width, old.width_pct), (merged.width, merged.width_pct), "unit {unit}");
+        assert_ne!((old.width, old.width_pct), first_part, "unit {unit}");
+        // With nothing changed after the sprmTWall, the merged cell has no change to show.
+        let t = table_of(3, &[row(unit, sizes, &[])]);
+        assert!(t.rows[0].cells[0].props.fmt_change.is_none(), "unit {unit}");
+    }
 }

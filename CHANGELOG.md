@@ -9,7 +9,8 @@ All crates share the workspace version. See [the versioning policy](docs/version
 - `read` takes a table's preferred width (`sprmTTableWidth`), its indent (`sprmTWidthIndent`) and each cell's
   preferred width (the `TC80`s of `sprmTDefTable`) from a `.doc` file. It read none of them, so a narrow table that Word
   2000 or later had indented came out at the left margin with no width of its own. A cell merged from several is as wide
-  as those together. A table width that `write` saved now reads back.
+  as those together, in the properties kept for a tracked formatting change too, and an automatic width takes away
+  the width stated before it. A table width that `write` saved now reads back.
 
 ### craft-table: Escape in a sheet closes the dialog around it
 
